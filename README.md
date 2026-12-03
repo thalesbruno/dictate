@@ -67,7 +67,7 @@ The menu bar icon shows the state:
 Start/Stop, Restart, **Model**, **Language** (auto-detect by default),
 **Push-to-Talk Key**, **Vocabulary…** (names and jargon Whisper should expect,
 e.g. `Kubernetes, Claude Code`), Sounds, Start at Login, and shortcuts to the
-privacy settings, config file and log.
+privacy settings (Accessibility, Input Monitoring, Microphone), config file and log.
 
 ### CLI
 

@@ -184,6 +184,15 @@ fn build_ui() -> Ui {
     let hotkey_menu = Submenu::new("Push-to-Talk Key", true);
     let hotkeys = check_group(&hotkey_menu, "hotkey", HOTKEYS);
 
+    let privacy_menu = Submenu::new("Privacy Settings", true);
+    privacy_menu
+        .append_items(&[
+            &MenuItem::with_id("privacy:Privacy_Accessibility", "Accessibility…", true, None),
+            &MenuItem::with_id("privacy:Privacy_ListenEvent", "Input Monitoring…", true, None),
+            &MenuItem::with_id("privacy:Privacy_Microphone", "Microphone…", true, None),
+        ])
+        .unwrap();
+
     let sounds = CheckMenuItem::with_id("sounds", "Sounds", true, false, None);
     let login = CheckMenuItem::with_id("login", "Start at Login", true, false, None);
 
@@ -200,7 +209,7 @@ fn build_ui() -> Ui {
         &sounds,
         &login,
         &PredefinedMenuItem::separator(),
-        &MenuItem::with_id("privacy", "Privacy Settings…", true, None),
+        &privacy_menu,
         &MenuItem::with_id("config", "Open Config File", true, None),
         &MenuItem::with_id("log", "Open Log", true, None),
         &PredefinedMenuItem::separator(),
@@ -242,7 +251,7 @@ impl Ui {
             "idle" => (Glyph::Idle, format!("Ready — hold {} to talk", cfg.hotkey_label())),
             "recording" => (Glyph::Recording, "Recording…".into()),
             "transcribing" => (Glyph::Busy, "Transcribing…".into()),
-            "needs-permission" => (Glyph::Off, "⚠ Allow Dictate in Accessibility & Input Monitoring".into()),
+            "needs-permission" => (Glyph::Off, "⚠ Allow Dictate in Accessibility && Input Monitoring".into()),
             "crashed" => (Glyph::Off, "⚠ Service stopped unexpectedly — see log".into()),
             _ => (Glyph::Off, "Stopped".into()),
         };
@@ -414,7 +423,7 @@ fn main() {
                                 let _ = proxy.send_event(Ev::LoginChanged);
                             });
                         }
-                        "privacy" => open(&["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]),
+                        "privacy" => open(&[&format!("x-apple.systempreferences:com.apple.preference.security?{key}")]),
                         "config" => open(&["-t", &config_path().to_string_lossy()]),
                         "log" => open(&["-a", "Console", &log_path().to_string_lossy()]),
                         "quit" => {
