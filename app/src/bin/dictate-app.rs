@@ -86,6 +86,7 @@ impl Service {
             .args(["python", "-u"])
             .arg(dir.join("dictate.py"))
             .args(cfg.service_args())
+            .args(["--parent-pid", &std::process::id().to_string()])
             .env("UV_PROJECT_ENVIRONMENT", venv_dir())
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin")
             .stdin(Stdio::null())
@@ -294,6 +295,8 @@ fn main() {
         }
     }
     let _ = fs::write(pid_path(), std::process::id().to_string());
+    // Clean up a service left behind by an instance that didn't exit cleanly.
+    let _ = Command::new("pkill").args(["-f", "Resources/service/dictate.py"]).status();
     let _ = fs::create_dir_all(log_path().parent().unwrap());
     let log = Arc::new(Mutex::new(
         OpenOptions::new().create(true).append(true).open(log_path()).expect("cannot open log"),

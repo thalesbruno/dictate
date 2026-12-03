@@ -83,10 +83,24 @@ def main() -> None:
     p.add_argument("--hotkey", default="alt_r", choices=HOTKEYS.keys())
     p.add_argument("--prompt", default=None, help="vocabulary hint, e.g. 'cmux, Claude Code'")
     p.add_argument("--quiet", action="store_true", help="no start/stop sounds")
+    p.add_argument("--parent-pid", type=int, default=None, help="exit when this process (the app) exits")
     args = p.parse_args()
 
     # Exit promptly and quietly when the app stops us.
     signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+
+    # If the app dies without stopping us, don't linger with the hotkey active.
+    if args.parent_pid:
+
+        def watch_parent() -> None:
+            while True:
+                time.sleep(1)
+                try:
+                    os.kill(args.parent_pid, 0)
+                except ProcessLookupError:
+                    os._exit(0)
+
+        threading.Thread(target=watch_parent, daemon=True).start()
 
     repo = MODELS.get(args.model, args.model)
     hotkey = HOTKEYS[args.hotkey]
