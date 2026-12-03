@@ -84,8 +84,8 @@ fn remote_size(url: &str) -> Option<u64> {
 }
 
 pub struct Transcriber {
-    // `state` borrows nothing from `ctx` in whisper-rs, but keep ctx alive alongside it.
-    _ctx: WhisperContext,
+    ctx: WhisperContext,
+    // State of the last run, kept for last_language(). Every run gets a fresh one.
     state: WhisperState,
 }
 
@@ -97,7 +97,7 @@ impl Transcriber {
         let ctx = WhisperContext::new_with_params(path, params)
             .map_err(|e| format!("couldn't load {}: {e}", path.display()))?;
         let state = ctx.create_state().map_err(|e| e.to_string())?;
-        let mut t = Transcriber { _ctx: ctx, state };
+        let mut t = Transcriber { ctx, state };
         t.run(&vec![0.0; SAMPLE_RATE], Some("en"), "", 512)?; // warm up the GPU kernels
         Ok(t)
     }
@@ -142,6 +142,10 @@ impl Transcriber {
         p.set_no_context(true);
         p.set_n_threads(4);
         p.set_audio_ctx(audio_ctx);
+        // A fresh state per run (about 10 ms). Reusing one across dictations, with audio_ctx
+        // changing between them, corrupted later results: stuttered words ("further, further,")
+        // and misheard phrases that the same clip never produced on its own.
+        self.state = self.ctx.create_state().map_err(|e| e.to_string())?;
         self.state.full(p, audio).map_err(|e| format!("transcription failed: {e}"))?;
 
         let mut text = String::new();
