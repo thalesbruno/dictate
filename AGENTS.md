@@ -31,7 +31,7 @@ speech, including mixed-language use.
 - `cargo run --release --example bench_whisper -- <model.bin> <clip.f32> [runs]`: one clip
   on a fresh state. Env: `WLANG`, `AUDIO_CTX`, `PROMPT`, `THREADS`.
 - The app uses the quantized model (`ggml-large-v3-turbo-q5_0.bin` for `turbo`). Benchmark
-  that one, not the fp16 file sitting next to it.
+  that one, not the full-precision model.
 
 ## Engine pitfalls (app/src/engine.rs)
 
@@ -39,7 +39,7 @@ speech, including mixed-language use.
   window is only used when a language is set. Results with logprob < -1 or repetitive text
   are retried with the full window.
 - `no_context` must stay `true`. Otherwise the previous transcript becomes the prompt, and
-  speech came out translated into the previous dictation.s language.
+  speech came out translated into the previous dictation's language.
 - Every run creates a fresh `WhisperState` (about 10 ms). Reusing one state across
   dictations while `audio_ctx` changed corrupted later results: stuttered words and
   misheard phrases.
@@ -55,5 +55,5 @@ touching the code.
 
 ## Conventions
 
-- Commit only when asked. Keep commit messages short and imperative, like the existing history.
+- Keep commit messages short and imperative, like the existing history.
 - Keep README.md in step when behavior, files or commands change.

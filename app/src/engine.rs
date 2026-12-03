@@ -143,7 +143,7 @@ impl Transcriber {
         p.set_n_threads(4);
         p.set_audio_ctx(audio_ctx);
         // A fresh state per run (about 10 ms). Reusing one across dictations, with audio_ctx
-        // changing between them, corrupted later results: stuttered words ("further, further,")
+        // changing between them, corrupted later results: stuttered, repeated words
         // and misheard phrases that the same clip never produced on its own.
         self.state = self.ctx.create_state().map_err(|e| e.to_string())?;
         self.state.full(p, audio).map_err(|e| format!("transcription failed: {e}"))?;
