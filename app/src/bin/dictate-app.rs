@@ -1,18 +1,13 @@
-//! Dictate.app — menu bar app that runs and controls the Whisper dictation service.
-//!
-//! It runs `service/dictate.py` (via uv) as a child process so macOS attributes the
-//! Microphone / Accessibility / Input Monitoring permissions to Dictate.app, reads the
-//! service's `@state` lines to update the icon, and writes everything to the log.
+//! Dictate.app — menu bar app: hold a key, speak, release; the text is pasted
+//! into the focused app. Everything runs in this process: the key listener
+//! (event tap), microphone (cpal), Whisper (whisper.cpp on Metal) and pasting.
 
-use dictate::{icon::Glyph, *};
+use dictate::{audio, engine, hotkey::Hotkey, icon::Glyph, paste, perms, *};
 use std::{
-    env,
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Write},
-    os::unix::process::CommandExt,
-    path::PathBuf,
-    process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    io::Write,
+    process::Command,
+    sync::{mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -29,9 +24,13 @@ use tray_icon::{
 #[derive(Debug)]
 enum Ev {
     Menu(String),
-    /// A `@kind value` line from the service, tagged with the run it came from.
-    Service(u64, String, String),
-    Exited(u64),
+    /// Push-to-talk key pressed (true) or released (false).
+    Key(bool),
+    /// Model download progress for load number `.0`.
+    Progress(u64, u32),
+    /// Model load number `.0` finished.
+    Loaded(u64, Result<(), String>),
+    Transcribed(Result<(), String>),
     Vocabulary(String),
     LoginChanged,
     /// Periodic check, used to notice newly granted permissions.
@@ -39,187 +38,183 @@ enum Ev {
     Quit,
 }
 
-// ---------- the Python service ----------
+type Log = Arc<Mutex<File>>;
 
-fn service_dir() -> PathBuf {
-    if let Ok(dir) = env::var("DICTATE_SERVICE_DIR") {
-        return dir.into();
-    }
-    // Inside the bundle: Contents/MacOS/Dictate → Contents/Resources/service
-    let exe = env::current_exe().unwrap_or_default();
-    let bundled = exe.parent().and_then(|p| p.parent()).map(|c| c.join("Resources/service"));
-    match bundled {
-        Some(p) if p.join("dictate.py").exists() => p,
-        // `cargo run` during development
-        _ => PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../service")),
-    }
-}
-
-fn find_uv() -> Option<PathBuf> {
-    let h = home();
-    let mut candidates = vec![
-        h.join(".local/bin/uv"),
-        h.join(".cargo/bin/uv"),
-        "/opt/homebrew/bin/uv".into(),
-        "/usr/local/bin/uv".into(),
-    ];
-    if let Ok(path) = env::var("PATH") {
-        candidates.extend(env::split_paths(&path).map(|d| d.join("uv")));
-    }
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-struct Service {
-    child: Option<Child>,
-    run_id: u64,
-    stopping: bool,
-}
-
-impl Service {
-    fn start(&mut self, cfg: &Config, log: &Arc<Mutex<File>>, proxy: &EventLoopProxy<Ev>) -> Result<(), String> {
-        let uv = find_uv().ok_or("uv not found: install it from https://docs.astral.sh/uv/")?;
-        let dir = service_dir();
-        self.run_id += 1;
-        self.stopping = false;
-        let run_id = self.run_id;
-        let mut child = Command::new(uv)
-            .args(["run", "--frozen", "--quiet", "--project"])
-            .arg(&dir)
-            .args(["python", "-u"])
-            .arg(dir.join("dictate.py"))
-            .args(cfg.service_args())
-            .args(["--parent-pid", &std::process::id().to_string()])
-            .env("UV_PROJECT_ENVIRONMENT", venv_dir())
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0) // own group, so stop() also reaches uv's child
-            .spawn()
-            .map_err(|e| format!("failed to start the service: {e}"))?;
-
-        logln(log, &format!("--- starting service: {}", cfg.service_args().join(" ")));
-        logln(
-            log,
-            &format!("permissions: accessibility={} input-monitoring={}", perms::accessibility(), perms::input_monitoring()),
-        );
-        let out = child.stdout.take().unwrap();
-        let err = child.stderr.take().unwrap();
-        for (stream, is_stdout) in [(Box::new(out) as Box<dyn std::io::Read + Send>, true), (Box::new(err), false)] {
-            let (log, proxy) = (log.clone(), proxy.clone());
-            thread::spawn(move || {
-                for line in BufReader::new(stream).lines().map_while(Result::ok) {
-                    if let Some(rest) = line.strip_prefix('@') {
-                        let (kind, value) = rest.split_once(' ').unwrap_or((rest, ""));
-                        let _ = proxy.send_event(Ev::Service(run_id, kind.into(), value.into()));
-                        if kind == "state" {
-                            continue; // keep the log readable
-                        }
-                    }
-                    logln(&log, &line);
-                }
-                if is_stdout {
-                    let _ = proxy.send_event(Ev::Exited(run_id));
-                }
-            });
-        }
-        self.child = Some(child);
-        Ok(())
-    }
-
-    fn stop(&mut self) {
-        let Some(mut child) = self.child.take() else { return };
-        self.stopping = true;
-        let pgid = child.id() as i32;
-        unsafe { libc::kill(-pgid, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = child.try_wait() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        unsafe { libc::kill(-pgid, libc::SIGKILL) };
-        let _ = child.wait();
-    }
-
-    fn running(&self) -> bool {
-        self.child.is_some()
-    }
-}
-
-fn logln(log: &Arc<Mutex<File>>, line: &str) {
+fn logln(log: &Log, line: &str) {
     if let Ok(mut f) = log.lock() {
         let _ = writeln!(f, "{line}");
     }
 }
 
-// ---------- macOS permissions ----------
+// ---------- transcription worker ----------
 
-mod perms {
-    use std::ffi::c_void;
+enum Job {
+    Load { id: u64, model: String },
+    Unload,
+    Transcribe { audio: Vec<f32>, language: Option<String>, prompt: String },
+}
 
-    #[link(name = "ApplicationServices", kind = "framework")]
-    unsafe extern "C" {
-        fn AXIsProcessTrusted() -> bool;
-        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
-        static kAXTrustedCheckOptionPrompt: *const c_void;
-    }
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        static kCFBooleanTrue: *const c_void;
-        static kCFTypeDictionaryKeyCallBacks: c_void;
-        static kCFTypeDictionaryValueCallBacks: c_void;
-        fn CFDictionaryCreate(
-            allocator: *const c_void,
-            keys: *const *const c_void,
-            values: *const *const c_void,
-            count: isize,
-            key_callbacks: *const c_void,
-            value_callbacks: *const c_void,
-        ) -> *const c_void;
-        fn CFRelease(cf: *const c_void);
-    }
-    #[link(name = "IOKit", kind = "framework")]
-    unsafe extern "C" {
-        fn IOHIDCheckAccess(request: u32) -> u32;
-        fn IOHIDRequestAccess(request: u32) -> bool;
-    }
-    const LISTEN_EVENT: u32 = 1; // kIOHIDRequestTypeListenEvent
-    const GRANTED: u32 = 0; // kIOHIDAccessTypeGranted
-
-    /// Accessibility: needed to paste (send ⌘V).
-    pub fn accessibility() -> bool {
-        unsafe { AXIsProcessTrusted() }
-    }
-
-    /// Input Monitoring: needed to see the push-to-talk key.
-    pub fn input_monitoring() -> bool {
-        unsafe { IOHIDCheckAccess(LISTEN_EVENT) == GRANTED }
-    }
-
-    /// Ask macOS to show its permission prompts. This adds Dictate to the lists in
-    /// System Settings with its current signature, so the user only flips the switches.
-    pub fn request_missing() {
-        unsafe {
-            if !AXIsProcessTrusted() {
-                let keys = [kAXTrustedCheckOptionPrompt];
-                let values = [kCFBooleanTrue];
-                let opts = CFDictionaryCreate(
-                    std::ptr::null(),
-                    keys.as_ptr(),
-                    values.as_ptr(),
-                    1,
-                    &raw const kCFTypeDictionaryKeyCallBacks,
-                    &raw const kCFTypeDictionaryValueCallBacks,
-                );
-                AXIsProcessTrustedWithOptions(opts);
-                CFRelease(opts);
-            }
-            if IOHIDCheckAccess(LISTEN_EVENT) != GRANTED {
-                IOHIDRequestAccess(LISTEN_EVENT);
+/// Owns the Whisper model on its own thread, so loading and transcribing never block the menu.
+fn spawn_worker(proxy: EventLoopProxy<Ev>, log: Log) -> mpsc::Sender<Job> {
+    let (tx, rx) = mpsc::channel::<Job>();
+    thread::spawn(move || {
+        let mut model: Option<engine::Transcriber> = None;
+        for job in rx {
+            match job {
+                Job::Load { id, model: name } => {
+                    model = None; // free the old model first
+                    let t = Instant::now();
+                    let result = engine::download(&name, |pct| {
+                        let _ = proxy.send_event(Ev::Progress(id, pct));
+                    })
+                    .and_then(|path| engine::Transcriber::load(&path));
+                    let result = result.map(|m| {
+                        logln(&log, &format!("model '{name}' loaded in {}", engine::secs_since(t)));
+                        model = Some(m);
+                    });
+                    let _ = proxy.send_event(Ev::Loaded(id, result));
+                }
+                Job::Unload => model = None,
+                Job::Transcribe { audio, language, prompt } => {
+                    let result = match model.as_mut() {
+                        None => Err("model not loaded".to_string()),
+                        Some(m) => {
+                            let t = Instant::now();
+                            m.transcribe(&audio, language.as_deref(), &prompt).and_then(|text| {
+                                let secs = audio.len() as f32 / engine::SAMPLE_RATE as f32;
+                                logln(&log, &format!("-> {text:?} ({secs:.1}s of audio in {})", engine::secs_since(t)));
+                                if text.is_empty() { Ok(()) } else { paste::paste(&format!("{text} ")) }
+                            })
+                        }
+                    };
+                    let _ = proxy.send_event(Ev::Transcribed(result));
+                }
             }
         }
+    });
+    tx
+}
+
+// ---------- app state ----------
+
+struct App {
+    cfg: Config,
+    log: Log,
+    proxy: EventLoopProxy<Ev>,
+    worker: mpsc::Sender<Job>,
+    hotkey: Option<Hotkey>,
+    recording: Option<audio::Recording>,
+    /// The user hasn't chosen Stop.
+    running: bool,
+    load_id: u64,
+    loading: bool,
+    download_pct: Option<u32>,
+    load_error: Option<String>,
+    transcribing: bool,
+    /// Last problem with a dictation, shown until the next recording.
+    error: Option<String>,
+}
+
+impl App {
+    fn state(&self) -> &'static str {
+        if !self.running {
+            "stopped"
+        } else if self.load_error.is_some() {
+            "crashed"
+        } else if self.loading {
+            "loading"
+        } else if self.hotkey.is_none() || !perms::accessibility() {
+            "needs-permission"
+        } else if self.recording.is_some() {
+            "recording"
+        } else if self.transcribing {
+            "transcribing"
+        } else {
+            "idle"
+        }
+    }
+
+    /// (Re)load the model and make sure the key listener runs.
+    fn start(&mut self) {
+        let _ = self.cfg.save();
+        self.running = true;
+        self.load_error = None;
+        self.error = None;
+        self.loading = true;
+        self.download_pct = None;
+        self.load_id += 1;
+        logln(&self.log, &format!("--- starting: model {}, key {}", self.cfg.model, self.cfg.hotkey));
+        let _ = self.worker.send(Job::Load { id: self.load_id, model: self.cfg.model.clone() });
+        self.ensure_hotkey();
+    }
+
+    fn stop(&mut self) {
+        self.running = false;
+        self.recording = None;
+        self.loading = false;
+        self.load_id += 1; // ignore a load still in flight
+        let _ = self.worker.send(Job::Unload);
+        logln(&self.log, "--- stopped");
+    }
+
+    fn ensure_hotkey(&mut self) {
+        if let Some(h) = &self.hotkey {
+            h.set_key(&self.cfg.hotkey);
+            return;
+        }
+        let proxy = self.proxy.clone();
+        match Hotkey::start(&self.cfg.hotkey, move |down| {
+            let _ = proxy.send_event(Ev::Key(down));
+        }) {
+            Ok(h) => self.hotkey = Some(h),
+            Err(e) => logln(&self.log, &format!("key listener: {e}")),
+        }
+        logln(
+            &self.log,
+            &format!(
+                "permissions: accessibility={} input-monitoring={} key-listener={}",
+                perms::accessibility(),
+                perms::input_monitoring(),
+                self.hotkey.is_some()
+            ),
+        );
+    }
+
+    fn key(&mut self, down: bool) {
+        if down {
+            if self.state() != "idle" {
+                return;
+            }
+            match audio::start() {
+                Ok(rec) => {
+                    self.recording = Some(rec);
+                    self.error = None;
+                    if self.cfg.sounds {
+                        paste::sound("Tink");
+                    }
+                }
+                Err(e) => {
+                    logln(&self.log, &format!("error: {e}"));
+                    self.error = Some(e);
+                }
+            }
+            return;
+        }
+        let Some(rec) = self.recording.take() else { return };
+        if self.cfg.sounds {
+            paste::sound("Pop");
+        }
+        let audio = rec.finish();
+        if audio.len() < engine::SAMPLE_RATE * 3 / 10 {
+            return; // a tap shorter than 0.3 s
+        }
+        if audio.iter().all(|&s| s == 0.0) {
+            self.error = Some("Microphone is silent: allow Dictate under Privacy Settings → Microphone".into());
+            return;
+        }
+        self.transcribing = true;
+        let language = (!self.cfg.language.is_empty()).then(|| self.cfg.language.clone());
+        let _ = self.worker.send(Job::Transcribe { audio, language, prompt: self.cfg.vocabulary.clone() });
     }
 }
 
@@ -307,7 +302,8 @@ fn glyph_icon(g: Glyph) -> Icon {
 }
 
 impl Ui {
-    fn sync_config(&self, cfg: &Config) {
+    fn update(&self, app: &App) {
+        let cfg = &app.cfg;
         for (key, item) in &self.models {
             item.set_checked(*key == cfg.model);
         }
@@ -318,20 +314,25 @@ impl Ui {
             item.set_checked(*key == cfg.hotkey);
         }
         self.sounds.set_checked(cfg.sounds);
-    }
 
-    fn show(&self, state: &str, cfg: &Config, error: Option<&str>) {
+        let state = app.state();
         let (glyph, text) = match state {
-            "loading" => (Glyph::Busy, "Loading model… (first run downloads it)".to_string()),
+            "loading" => (
+                Glyph::Busy,
+                match app.download_pct {
+                    Some(p) if p < 100 => format!("Downloading model… {p}%"),
+                    _ => "Loading model…".to_string(),
+                },
+            ),
             "idle" => (Glyph::Idle, format!("Ready — hold {} to talk", cfg.hotkey_label())),
             "recording" => (Glyph::Recording, "Recording…".into()),
             "transcribing" => (Glyph::Busy, "Transcribing…".into()),
-            "needs-permission" => (Glyph::Off, "⚠ Allow Dictate in Accessibility && Input Monitoring".into()),
-            "crashed" => (Glyph::Off, "⚠ Service stopped unexpectedly — see log".into()),
+            "needs-permission" => (Glyph::Off, "⚠ Allow Dictate in Accessibility & Input Monitoring".into()),
+            "crashed" => (Glyph::Off, format!("⚠ {}", app.load_error.as_deref().unwrap_or("error"))),
             _ => (Glyph::Off, "Stopped".into()),
         };
-        let text = match error {
-            Some(e) if state == "idle" || state == "crashed" => format!("⚠ {e}"),
+        let text = match &app.error {
+            Some(e) if state == "idle" => format!("⚠ {e}"),
             _ => text,
         };
         let _ = if icon::is_template(glyph) {
@@ -340,10 +341,9 @@ impl Ui {
             self.tray.set_icon(Some(glyph_icon(glyph)))
         };
         let _ = self.tray.set_tooltip(Some(format!("Dictate — {text}")));
-        self.status.set_text(text);
-        let running = !matches!(state, "stopped" | "crashed" | "");
-        self.toggle.set_text(if running { "Stop" } else { "Start" });
-        write_state(if state.is_empty() { "stopped" } else { state });
+        self.status.set_text(text.replace('&', "&&")); // a single & marks a mnemonic in menus
+        self.toggle.set_text(if app.running { "Stop" } else { "Start" });
+        write_state(state);
     }
 }
 
@@ -379,10 +379,8 @@ fn main() {
         }
     }
     let _ = fs::write(pid_path(), std::process::id().to_string());
-    // Clean up a service left behind by an instance that didn't exit cleanly.
-    let _ = Command::new("pkill").args(["-f", "Resources/service/dictate.py"]).status();
     let _ = fs::create_dir_all(log_path().parent().unwrap());
-    let log = Arc::new(Mutex::new(
+    let log: Log = Arc::new(Mutex::new(
         OpenOptions::new().create(true).append(true).open(log_path()).expect("cannot open log"),
     ));
 
@@ -405,80 +403,82 @@ fn main() {
             }
         });
     }
-
     {
         let proxy = proxy.clone();
         thread::spawn(move || {
-            loop {
+            while proxy.send_event(Ev::Tick).is_ok() {
                 thread::sleep(Duration::from_secs(2));
-                if proxy.send_event(Ev::Tick).is_err() {
-                    break;
-                }
             }
         });
     }
 
-    let mut cfg = Config::load();
-    let mut service = Service { child: None, run_id: 0, stopping: false };
+    let mut app = App {
+        cfg: Config::load(),
+        worker: spawn_worker(proxy.clone(), log.clone()),
+        log,
+        proxy: proxy.clone(),
+        hotkey: None,
+        recording: None,
+        running: false,
+        load_id: 0,
+        loading: false,
+        download_pct: None,
+        load_error: None,
+        transcribing: false,
+        error: None,
+    };
     let mut ui: Option<Ui> = None;
-    let mut state = String::from("loading");
-    let mut error: Option<String> = None;
+    let mut last_state = "";
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
-        let mut restart = false;
-
         match event {
             Event::NewEvents(StartCause::Init) => {
                 let u = build_ui();
-                u.sync_config(&cfg);
                 u.login.set_checked(login_item_enabled());
                 ui = Some(u);
                 perms::request_missing();
-                restart = true;
+                app.start();
             }
             Event::UserEvent(ev) => match ev {
-                Ev::Service(id, kind, value) if id == service.run_id => match kind.as_str() {
-                    "state" => {
-                        if value == "recording" {
-                            error = None;
-                        }
-                        state = value;
-                    }
-                    "error" => error = Some(value),
-                    _ => {}
-                },
-                Ev::Service(..) => {}
-                Ev::Exited(id) if id == service.run_id => {
-                    if let Some(mut child) = service.child.take() {
-                        let _ = child.wait();
-                    }
-                    if !service.stopping {
-                        state = "crashed".into();
+                Ev::Key(down) => app.key(down),
+                Ev::Progress(id, pct) if id == app.load_id => app.download_pct = Some(pct),
+                Ev::Progress(..) => return,
+                Ev::Loaded(id, result) if id == app.load_id => {
+                    app.loading = false;
+                    if let Err(e) = result {
+                        logln(&app.log, &format!("error: {e}"));
+                        app.load_error = Some(e);
                     }
                 }
-                Ev::Exited(_) => {}
+                Ev::Loaded(..) => return,
+                Ev::Transcribed(result) => {
+                    app.transcribing = false;
+                    if let Err(e) = result {
+                        logln(&app.log, &format!("error: {e}"));
+                        app.error = Some(e);
+                    }
+                }
                 Ev::Vocabulary(v) => {
-                    cfg.vocabulary = v;
-                    restart = true;
-                }
-                Ev::Tick => {
-                    if state != "needs-permission" {
-                        return;
-                    }
-                    if !(perms::accessibility() && perms::input_monitoring()) {
-                        return;
-                    }
-                    logln(&log, "permissions granted, restarting the service");
-                    restart = true;
+                    app.cfg.vocabulary = v;
+                    let _ = app.cfg.save();
                 }
                 Ev::LoginChanged => {
                     if let Some(u) = &ui {
                         u.login.set_checked(login_item_enabled());
                     }
                 }
+                Ev::Tick => {
+                    // Pick up permissions granted while we're running.
+                    if app.running && app.hotkey.is_none() && perms::input_monitoring() {
+                        app.ensure_hotkey();
+                    }
+                    if app.state() == last_state {
+                        return; // nothing to redraw
+                    }
+                }
                 Ev::Quit => {
-                    service.stop();
+                    app.hotkey = None;
                     let _ = fs::remove_file(pid_path());
                     write_state("stopped");
                     *control_flow = ControlFlow::Exit;
@@ -487,32 +487,23 @@ fn main() {
                 Ev::Menu(id) => {
                     let (group, key) = id.split_once(':').unwrap_or((id.as_str(), ""));
                     match group {
-                        "toggle" if service.running() => {
-                            service.stop();
-                            state = "stopped".into();
-                        }
-                        "toggle" => restart = true,
+                        "toggle" if app.running => app.stop(),
+                        "toggle" => app.start(),
                         "restart" => {
-                            cfg = Config::load(); // pick up hand edits
-                            restart = true;
+                            app.cfg = Config::load(); // pick up hand edits
+                            app.start();
                         }
                         "model" => {
-                            cfg.model = key.into();
-                            restart = true;
+                            app.cfg.model = key.into();
+                            app.start();
                         }
-                        "lang" => {
-                            cfg.language = key.into();
-                            restart = true;
-                        }
+                        "lang" => app.cfg.language = key.into(),
                         "hotkey" => {
-                            cfg.hotkey = key.into();
-                            restart = true;
+                            app.cfg.hotkey = key.into();
+                            app.ensure_hotkey();
                         }
-                        "sounds" => {
-                            cfg.sounds = !cfg.sounds;
-                            restart = true;
-                        }
-                        "vocabulary" => ask_vocabulary(&cfg.vocabulary, proxy.clone()),
+                        "sounds" => app.cfg.sounds = !app.cfg.sounds,
+                        "vocabulary" => ask_vocabulary(&app.cfg.vocabulary, proxy.clone()),
                         "login" => {
                             let on = !login_item_enabled();
                             let proxy = proxy.clone();
@@ -529,27 +520,14 @@ fn main() {
                         }
                         _ => {}
                     }
+                    let _ = app.cfg.save();
                 }
             },
             _ => return,
         }
-
-        if restart {
-            let _ = cfg.save();
-            service.stop();
-            error = None;
-            state = match service.start(&cfg, &log, &proxy) {
-                Ok(()) => "loading".into(),
-                Err(e) => {
-                    logln(&log, &format!("error: {e}"));
-                    error = Some(e);
-                    "crashed".into()
-                }
-            };
-        }
         if let Some(u) = &ui {
-            u.sync_config(&cfg);
-            u.show(&state, &cfg, error.as_deref());
+            u.update(&app);
+            last_state = app.state();
         }
     });
 }

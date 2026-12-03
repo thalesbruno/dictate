@@ -14,13 +14,18 @@ name = "dictate-app"
 path = "src/bin/dictate-app.rs"
 
 [dependencies]
+arboard = "3.7.0"
 clap = { version = "4.6.10", features = ["derive"] }
+core-foundation = "0.10.1"
+core-graphics = "0.25.0"
+cpal = "0.18.2"
 libc = "0.2.191"
 serde = { version = "1.0.229", features = ["derive"] }
 signal-hook = "0.4.6"
 tao = "0.38.0"
 toml = "1.2.3"
 tray-icon = "0.27.0"
+whisper-rs = { version = "0.16.0", features = ["metal"] }
 
 [profile.release]
 strip = true

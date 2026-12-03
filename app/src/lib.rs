@@ -4,7 +4,12 @@
 use serde::{Deserialize, Serialize};
 use std::{env, fs, io, path::PathBuf, process::Command};
 
+pub mod audio;
+pub mod engine;
+pub mod hotkey;
 pub mod icon;
+pub mod paste;
+pub mod perms;
 
 pub const BUNDLE_ID: &str = "io.github.thalesbruno.dictate";
 

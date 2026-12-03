@@ -17,7 +17,7 @@ die()  { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 [[ "$(uname -s)" == Darwin ]] || die "Dictate only runs on macOS"
 [[ "$(uname -m)" == arm64 ]]  || die "Dictate needs Apple Silicon (it uses MLX)"
 command -v cargo >/dev/null   || die "Rust is required: https://rustup.rs"
-command -v uv >/dev/null      || die "uv is required: https://docs.astral.sh/uv/"
+command -v cmake >/dev/null   || die "cmake is required to build whisper.cpp: brew install cmake"
 
 step "Building"
 cargo build --release --manifest-path "$ROOT/app/Cargo.toml"
@@ -26,10 +26,9 @@ VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/app/Cargo.toml" | head -1)
 step "Assembling Dictate.app"
 BUILD="$ROOT/app/target/Dictate.app"
 rm -rf "$BUILD"
-mkdir -p "$BUILD/Contents/MacOS" "$BUILD/Contents/Resources/service"
+mkdir -p "$BUILD/Contents/MacOS" "$BUILD/Contents/Resources"
 cp "$ROOT/app/target/release/dictate-app" "$BUILD/Contents/MacOS/Dictate"
 sed "s/__VERSION__/$VERSION/g" "$ROOT/app/macos/Info.plist" > "$BUILD/Contents/Info.plist"
-cp "$ROOT/service/"{dictate.py,pyproject.toml,uv.lock,.python-version} "$BUILD/Contents/Resources/service/"
 cp "$ROOT/app/macos/AppIcon.icns" "$BUILD/Contents/Resources/"
 
 step "Signing"
@@ -53,8 +52,10 @@ rm -rf "$DEST/Dictate.app"
 ditto "$BUILD" "$DEST/Dictate.app"
 touch "$DEST/Dictate.app"  # refresh the Finder icon
 
-step "Installing Python dependencies (first time takes a minute)"
-UV_PROJECT_ENVIRONMENT="$SUPPORT/venv" uv sync --frozen --quiet --project "$DEST/Dictate.app/Contents/Resources/service"
+if [[ -d "$SUPPORT/venv" ]]; then
+  step "Removing the Python environment from earlier versions"
+  rm -rf "$SUPPORT/venv"
+fi
 
 step "Installing the dictate CLI"
 cargo install --quiet --locked --path "$ROOT/app" --bin dictate --force
@@ -67,7 +68,8 @@ fi
 cat <<MSG
 
 Dictate is installed. Look for the microphone in your menu bar.
-First run: allow Dictate.app in System Settings → Privacy & Security →
-Accessibility and Input Monitoring, then choose Restart from its menu
-(or run \`dictate restart\`). macOS asks for the microphone on first use.
+First run: allow Dictate in System Settings → Privacy & Security →
+Accessibility and Input Monitoring (it starts listening as soon as both are on),
+and allow the microphone the first time you dictate. The first launch downloads
+the Whisper model (Turbo: 574 MB).
 MSG
