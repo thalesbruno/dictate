@@ -34,6 +34,8 @@ enum Ev {
     Exited(u64),
     Vocabulary(String),
     LoginChanged,
+    /// Periodic check, used to notice newly granted permissions.
+    Tick,
     Quit,
 }
 
@@ -97,6 +99,10 @@ impl Service {
             .map_err(|e| format!("failed to start the service: {e}"))?;
 
         logln(log, &format!("--- starting service: {}", cfg.service_args().join(" ")));
+        logln(
+            log,
+            &format!("permissions: accessibility={} input-monitoring={}", perms::accessibility(), perms::input_monitoring()),
+        );
         let out = child.stdout.take().unwrap();
         let err = child.stderr.take().unwrap();
         for (stream, is_stdout) in [(Box::new(out) as Box<dyn std::io::Read + Send>, true), (Box::new(err), false)] {
@@ -145,6 +151,75 @@ impl Service {
 fn logln(log: &Arc<Mutex<File>>, line: &str) {
     if let Ok(mut f) = log.lock() {
         let _ = writeln!(f, "{line}");
+    }
+}
+
+// ---------- macOS permissions ----------
+
+mod perms {
+    use std::ffi::c_void;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+        static kAXTrustedCheckOptionPrompt: *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            count: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOHIDCheckAccess(request: u32) -> u32;
+        fn IOHIDRequestAccess(request: u32) -> bool;
+    }
+    const LISTEN_EVENT: u32 = 1; // kIOHIDRequestTypeListenEvent
+    const GRANTED: u32 = 0; // kIOHIDAccessTypeGranted
+
+    /// Accessibility: needed to paste (send ⌘V).
+    pub fn accessibility() -> bool {
+        unsafe { AXIsProcessTrusted() }
+    }
+
+    /// Input Monitoring: needed to see the push-to-talk key.
+    pub fn input_monitoring() -> bool {
+        unsafe { IOHIDCheckAccess(LISTEN_EVENT) == GRANTED }
+    }
+
+    /// Ask macOS to show its permission prompts. This adds Dictate to the lists in
+    /// System Settings with its current signature, so the user only flips the switches.
+    pub fn request_missing() {
+        unsafe {
+            if !AXIsProcessTrusted() {
+                let keys = [kAXTrustedCheckOptionPrompt];
+                let values = [kCFBooleanTrue];
+                let opts = CFDictionaryCreate(
+                    std::ptr::null(),
+                    keys.as_ptr(),
+                    values.as_ptr(),
+                    1,
+                    &raw const kCFTypeDictionaryKeyCallBacks,
+                    &raw const kCFTypeDictionaryValueCallBacks,
+                );
+                AXIsProcessTrustedWithOptions(opts);
+                CFRelease(opts);
+            }
+            if IOHIDCheckAccess(LISTEN_EVENT) != GRANTED {
+                IOHIDRequestAccess(LISTEN_EVENT);
+            }
+        }
     }
 }
 
@@ -331,6 +406,18 @@ fn main() {
         });
     }
 
+    {
+        let proxy = proxy.clone();
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_secs(2));
+                if proxy.send_event(Ev::Tick).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
     let mut cfg = Config::load();
     let mut service = Service { child: None, run_id: 0, stopping: false };
     let mut ui: Option<Ui> = None;
@@ -347,6 +434,7 @@ fn main() {
                 u.sync_config(&cfg);
                 u.login.set_checked(login_item_enabled());
                 ui = Some(u);
+                perms::request_missing();
                 restart = true;
             }
             Event::UserEvent(ev) => match ev {
@@ -372,6 +460,16 @@ fn main() {
                 Ev::Exited(_) => {}
                 Ev::Vocabulary(v) => {
                     cfg.vocabulary = v;
+                    restart = true;
+                }
+                Ev::Tick => {
+                    if state != "needs-permission" {
+                        return;
+                    }
+                    if !(perms::accessibility() && perms::input_monitoring()) {
+                        return;
+                    }
+                    logln(&log, "permissions granted, restarting the service");
                     restart = true;
                 }
                 Ev::LoginChanged => {

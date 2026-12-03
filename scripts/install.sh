@@ -30,6 +30,7 @@ mkdir -p "$BUILD/Contents/MacOS" "$BUILD/Contents/Resources/service"
 cp "$ROOT/app/target/release/dictate-app" "$BUILD/Contents/MacOS/Dictate"
 sed "s/__VERSION__/$VERSION/g" "$ROOT/app/macos/Info.plist" > "$BUILD/Contents/Info.plist"
 cp "$ROOT/service/"{dictate.py,pyproject.toml,uv.lock,.python-version} "$BUILD/Contents/Resources/service/"
+cp "$ROOT/app/macos/AppIcon.icns" "$BUILD/Contents/Resources/"
 
 step "Signing"
 if security find-identity -p codesigning 2>/dev/null | grep -q "\"$IDENTITY\""; then
@@ -50,6 +51,7 @@ fi
 mkdir -p "$DEST"
 rm -rf "$DEST/Dictate.app"
 ditto "$BUILD" "$DEST/Dictate.app"
+touch "$DEST/Dictate.app"  # refresh the Finder icon
 
 step "Installing Python dependencies (first time takes a minute)"
 UV_PROJECT_ENVIRONMENT="$SUPPORT/venv" uv sync --frozen --quiet --project "$DEST/Dictate.app/Contents/Resources/service"
