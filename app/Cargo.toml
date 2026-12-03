@@ -1,0 +1,27 @@
+[package]
+name = "dictate"
+version = "0.1.0"
+edition = "2024"
+description = "Push-to-talk local Whisper dictation for macOS: menu bar app and CLI"
+license = "MIT"
+
+[[bin]]
+name = "dictate"
+path = "src/bin/dictate.rs"
+
+[[bin]]
+name = "dictate-app"
+path = "src/bin/dictate-app.rs"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+libc = "0.2.191"
+serde = { version = "1.0.229", features = ["derive"] }
+signal-hook = "0.4.6"
+tao = "0.38.0"
+toml = "1.2.3"
+tray-icon = "0.27.0"
+
+[profile.release]
+strip = true
+lto = true
