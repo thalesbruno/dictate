@@ -98,12 +98,33 @@ impl Transcriber {
             .map_err(|e| format!("couldn't load {}: {e}", path.display()))?;
         let state = ctx.create_state().map_err(|e| e.to_string())?;
         let mut t = Transcriber { _ctx: ctx, state };
-        t.transcribe(&vec![0.0; SAMPLE_RATE], None, "")?; // warm up the GPU kernels
+        t.run(&vec![0.0; SAMPLE_RATE], None, "", 512)?; // warm up the GPU kernels
         Ok(t)
     }
 
     /// Transcribe 16 kHz mono audio. `language` None = auto-detect.
-    pub fn transcribe(&mut self, audio: &[f32], language: Option<&str>, prompt: &str) -> Result<String, String> {
+    ///
+    /// Whisper pads every clip to 30 s. For speed we first encode only as much audio as the
+    /// clip needs (1500 encoder frames = 30 s; never below 512, where quality drops). That
+    /// occasionally produces garbage, so if the result looks unreliable we transcribe again
+    /// with the full window, using the same checks as OpenAI's Whisper (average log
+    /// probability below -1, or heavily repetitive text).
+    pub fn transcribe(&mut self, audio: &[f32], language: Option<&str>, prompt: &str) -> Result<Transcript, String> {
+        let secs = audio.len() as f32 / SAMPLE_RATE as f32;
+        if secs >= 28.0 {
+            return self.run(audio, language, prompt, 0);
+        }
+        let window = ((secs * 50.0).ceil() as i32 + 128).clamp(512, 1500);
+        let fast = self.run(audio, language, prompt, window)?;
+        if !fast.unreliable() {
+            return Ok(fast);
+        }
+        let mut full = self.run(audio, language, prompt, 0)?;
+        full.retried_from = Some((fast.text, fast.avg_logprob));
+        Ok(full)
+    }
+
+    fn run(&mut self, audio: &[f32], language: Option<&str>, prompt: &str, audio_ctx: i32) -> Result<Transcript, String> {
         let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         p.set_language(Some(language.unwrap_or("auto")));
         if !prompt.trim().is_empty() {
@@ -115,20 +136,59 @@ impl Transcriber {
         p.set_print_timestamps(false);
         p.set_no_timestamps(true);
         p.set_n_threads(4);
-        // Whisper pads every clip to 30 s; for short clips, only encode what's needed.
-        // 1500 encoder frames = 30 s. Below ~10 s (512 frames) quality drops, so never go lower.
-        let secs = audio.len() as f32 / SAMPLE_RATE as f32;
-        if secs < 28.0 {
-            p.set_audio_ctx(((secs * 50.0).ceil() as i32 + 128).clamp(512, 1500));
-        }
+        p.set_audio_ctx(audio_ctx);
         self.state.full(p, audio).map_err(|e| format!("transcription failed: {e}"))?;
-        let text: String = self
-            .state
-            .as_iter()
-            .map(|s| s.to_str_lossy().map(|t| t.into_owned()).unwrap_or_default())
-            .collect();
-        Ok(clean(&text))
+
+        let mut text = String::new();
+        let (mut logprob_sum, mut n_tokens) = (0.0f32, 0usize);
+        for seg in self.state.as_iter() {
+            text.push_str(&seg.to_str_lossy().map(|t| t.into_owned()).unwrap_or_default());
+            for i in 0..seg.n_tokens() {
+                let Some(tok) = seg.get_token(i) else { continue };
+                let piece = tok.to_str_lossy().map(|t| t.into_owned()).unwrap_or_default();
+                if piece.starts_with("[_") || piece.starts_with("<|") {
+                    continue; // special tokens
+                }
+                logprob_sum += tok.token_probability().max(1e-6).ln();
+                n_tokens += 1;
+            }
+        }
+        let avg_logprob = if n_tokens == 0 { 0.0 } else { logprob_sum / n_tokens as f32 };
+        Ok(Transcript { text: clean(&text), avg_logprob, retried_from: None })
     }
+
+    /// Language Whisper used for the last transcription (the detected one when auto).
+    pub fn last_language(&self) -> &'static str {
+        whisper_rs::get_lang_str(self.state.full_lang_id_from_state()).unwrap_or("?")
+    }
+}
+
+pub struct Transcript {
+    pub text: String,
+    /// Mean log probability of the text tokens; below -1 is unreliable.
+    pub avg_logprob: f32,
+    /// When the fast pass looked wrong: its text and score (we then used the full window).
+    pub retried_from: Option<(String, f32)>,
+}
+
+impl Transcript {
+    fn unreliable(&self) -> bool {
+        self.avg_logprob < -1.0 || repetitive(&self.text)
+    }
+}
+
+/// Text where a few words repeat over and over, e.g. "- 2, - 2, - 2, ...".
+fn repetitive(text: &str) -> bool {
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    if words.len() < 12 {
+        return false;
+    }
+    let distinct: std::collections::HashSet<&String> = words.iter().collect();
+    (distinct.len() as f32) / (words.len() as f32) < 0.35
 }
 
 /// Drop whisper.cpp's non-speech markers: "[BLANK_AUDIO]", "[MUSIC]", or a clip that
@@ -157,6 +217,14 @@ pub fn secs_since(t: Instant) -> String {
 #[cfg(test)]
 mod tests {
     use super::clean;
+
+    #[test]
+    fn detects_repetition() {
+        use super::repetitive;
+        assert!(repetitive("- 2, - 2, 2,2, - 2, 2, 3, 2, 2, 2, 1,2- 1,5-2 - 1,4 is - 1,2 almost - 2.b 2, 2 - 2,b 2, works"));
+        assert!(!repetitive("Okay, it's probably my dictation, or like I'm not a native English speaker, so I guess it's my fault"));
+        assert!(!repetitive("Now a quick one."));
+    }
 
     #[test]
     fn strips_markers() {

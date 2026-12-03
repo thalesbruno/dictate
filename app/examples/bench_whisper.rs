@@ -19,7 +19,9 @@ fn main() {
 
     for i in 0..=runs {
         let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        p.set_language(Some("en"));
+        let lang = std::env::var("WLANG").unwrap_or("en".into());
+        p.set_language(Some(Box::leak(lang.into_boxed_str())));
+        if let Ok(prompt) = std::env::var("PROMPT") { p.set_initial_prompt(Box::leak(prompt.into_boxed_str())); }
         p.set_print_progress(false);
         p.set_print_realtime(false);
         p.set_print_special(false);
@@ -35,6 +37,7 @@ fn main() {
         let t = Instant::now();
         state.full(p, &pcm).unwrap();
         let text: String = state.as_iter().map(|s| s.to_str_lossy().unwrap().into_owned()).collect();
-        println!("{} {:.2}s {}", if i == 0 { "warm-up" } else { "run    " }, t.elapsed().as_secs_f32(), if i == 0 { text.trim() } else { "" });
+        let detected = whisper_rs::get_lang_str(state.full_lang_id_from_state()).unwrap_or("?");
+        println!("{} {:.2}s [{detected}] {}", if i == 0 { "warm-up" } else { "run    " }, t.elapsed().as_secs_f32(), if i == 0 { text.trim() } else { "" });
     }
 }

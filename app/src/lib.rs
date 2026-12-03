@@ -79,6 +79,9 @@ pub struct Config {
     pub vocabulary: String,
     /// Play a sound when recording starts and stops
     pub sounds: bool,
+    /// Debugging aid: keep the 20 most recent clips as raw 16 kHz mono f32 in
+    /// ~/Library/Application Support/Dictate/recordings/
+    pub save_last_recording: bool,
 }
 
 impl Default for Config {
@@ -89,6 +92,7 @@ impl Default for Config {
             hotkey: "alt_r".into(),
             vocabulary: String::new(),
             sounds: true,
+            save_last_recording: false,
         }
     }
 }
@@ -102,6 +106,7 @@ const CONFIG_HEADER: &str = "\
 # hotkey     alt_r | cmd_r | ctrl_r | f13   (hold to talk)
 # vocabulary words Whisper should expect, e.g. \"Kubernetes, Claude Code\"
 # sounds     play a sound when recording starts/stops
+# save_last_recording  keep the 20 most recent clips on disk (for debugging transcriptions)
 
 ";
 

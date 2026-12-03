@@ -51,7 +51,7 @@ fn logln(log: &Log, line: &str) {
 enum Job {
     Load { id: u64, model: String },
     Unload,
-    Transcribe { audio: Vec<f32>, language: Option<String>, prompt: String },
+    Transcribe { audio: Vec<f32>, language: Option<String>, prompt: String, save: bool },
 }
 
 /// Owns the Whisper model on its own thread, so loading and transcribing never block the menu.
@@ -75,15 +75,28 @@ fn spawn_worker(proxy: EventLoopProxy<Ev>, log: Log) -> mpsc::Sender<Job> {
                     let _ = proxy.send_event(Ev::Loaded(id, result));
                 }
                 Job::Unload => model = None,
-                Job::Transcribe { audio, language, prompt } => {
+                Job::Transcribe { audio, language, prompt, save } => {
+                    let saved = if save { save_recording(&audio) } else { String::new() };
                     let result = match model.as_mut() {
                         None => Err("model not loaded".to_string()),
                         Some(m) => {
                             let t = Instant::now();
-                            m.transcribe(&audio, language.as_deref(), &prompt).and_then(|text| {
+                            m.transcribe(&audio, language.as_deref(), &prompt).and_then(|tr| {
                                 let secs = audio.len() as f32 / engine::SAMPLE_RATE as f32;
-                                logln(&log, &format!("-> {text:?} ({secs:.1}s of audio in {})", engine::secs_since(t)));
-                                if text.is_empty() { Ok(()) } else { paste::paste(&format!("{text} ")) }
+                                let lang = m.last_language();
+                                if let Some((bad, score)) = &tr.retried_from {
+                                    logln(&log, &format!("   fast pass rejected (logprob {score:.2}): {bad:?}"));
+                                }
+                                logln(
+                                    &log,
+                                    &format!(
+                                        "-> {:?} ({secs:.1}s of audio in {}, {lang}, logprob {:.2}{saved})",
+                                        tr.text,
+                                        engine::secs_since(t),
+                                        tr.avg_logprob
+                                    ),
+                                );
+                                if tr.text.is_empty() { Ok(()) } else { paste::paste(&format!("{} ", tr.text)) }
                             })
                         }
                     };
@@ -93,6 +106,24 @@ fn spawn_worker(proxy: EventLoopProxy<Ev>, log: Log) -> mpsc::Sender<Job> {
         }
     });
     tx
+}
+
+/// Keep the clip (debugging aid, opt-in); the 20 most recent are kept.
+fn save_recording(audio: &[f32]) -> String {
+    let dir = support_dir().join("recordings");
+    let _ = fs::create_dir_all(&dir);
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let name = format!("{ms}.f32");
+    let bytes: Vec<u8> = audio.iter().flat_map(|s| s.to_le_bytes()).collect();
+    if fs::write(dir.join(&name), bytes).is_err() {
+        return String::new();
+    }
+    let mut files: Vec<_> = fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    files.sort();
+    for old in files.iter().rev().skip(20) {
+        let _ = fs::remove_file(old);
+    }
+    format!(", saved {name}")
 }
 
 // ---------- app state ----------
@@ -214,7 +245,12 @@ impl App {
         }
         self.transcribing = true;
         let language = (!self.cfg.language.is_empty()).then(|| self.cfg.language.clone());
-        let _ = self.worker.send(Job::Transcribe { audio, language, prompt: self.cfg.vocabulary.clone() });
+        let _ = self.worker.send(Job::Transcribe {
+            audio,
+            language,
+            prompt: self.cfg.vocabulary.clone(),
+            save: self.cfg.save_last_recording,
+        });
     }
 }
 
