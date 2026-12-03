@@ -136,6 +136,10 @@ impl Transcriber {
         p.set_print_special(false);
         p.set_print_timestamps(false);
         p.set_no_timestamps(true);
+        // Each dictation stands alone. whisper.cpp otherwise feeds the previous result in as
+        // context, so after a Portuguese dictation it would "continue" in Portuguese and
+        // translate English speech, even with the language set to English.
+        p.set_no_context(true);
         p.set_n_threads(4);
         p.set_audio_ctx(audio_ctx);
         self.state.full(p, audio).map_err(|e| format!("transcription failed: {e}"))?;
