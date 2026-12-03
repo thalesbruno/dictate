@@ -98,20 +98,21 @@ impl Transcriber {
             .map_err(|e| format!("couldn't load {}: {e}", path.display()))?;
         let state = ctx.create_state().map_err(|e| e.to_string())?;
         let mut t = Transcriber { _ctx: ctx, state };
-        t.run(&vec![0.0; SAMPLE_RATE], None, "", 512)?; // warm up the GPU kernels
+        t.run(&vec![0.0; SAMPLE_RATE], Some("en"), "", 512)?; // warm up the GPU kernels
         Ok(t)
     }
 
     /// Transcribe 16 kHz mono audio. `language` None = auto-detect.
     ///
-    /// Whisper pads every clip to 30 s. For speed we first encode only as much audio as the
-    /// clip needs (1500 encoder frames = 30 s; never below 512, where quality drops). That
-    /// occasionally produces garbage, so if the result looks unreliable we transcribe again
-    /// with the full window, using the same checks as OpenAI's Whisper (average log
-    /// probability below -1, or heavily repetitive text).
+    /// Whisper pads every clip to 30 s. When the language is set, we encode only as much
+    /// audio as the clip needs (1500 encoder frames = 30 s; never below 512, where quality
+    /// drops), which is 2–3x faster for short clips. Not with auto-detect: whisper.cpp's
+    /// language detection combined with a reduced window produces garbage on some clips.
+    /// As a backstop, a result that looks unreliable is redone with the full window, using
+    /// OpenAI Whisper's checks (average log probability below -1, or repetitive text).
     pub fn transcribe(&mut self, audio: &[f32], language: Option<&str>, prompt: &str) -> Result<Transcript, String> {
         let secs = audio.len() as f32 / SAMPLE_RATE as f32;
-        if secs >= 28.0 {
+        if secs >= 28.0 || language.is_none() {
             return self.run(audio, language, prompt, 0);
         }
         let window = ((secs * 50.0).ceil() as i32 + 128).clamp(512, 1500);
