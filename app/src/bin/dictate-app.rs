@@ -87,6 +87,9 @@ fn spawn_worker(proxy: EventLoopProxy<Ev>, log: Log) -> mpsc::Sender<Job> {
                                 if let Some((bad, score)) = &tr.retried_from {
                                     logln(&log, &format!("   fast pass rejected (logprob {score:.2}): {bad:?}"));
                                 }
+                                if let Some(echo) = &tr.dropped_echo {
+                                    logln(&log, &format!("   dropped, only repeats the vocabulary: {echo:?}"));
+                                }
                                 logln(
                                     &log,
                                     &format!(

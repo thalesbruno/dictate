@@ -111,6 +111,14 @@ impl Transcriber {
     /// As a backstop, a result that looks unreliable is redone with the full window, using
     /// OpenAI Whisper's checks (average log probability below -1, or repetitive text).
     pub fn transcribe(&mut self, audio: &[f32], language: Option<&str>, prompt: &str) -> Result<Transcript, String> {
+        let mut tr = self.transcribe_with_retry(audio, language, prompt)?;
+        if echoes_vocabulary(&tr, prompt) {
+            tr.dropped_echo = Some(std::mem::take(&mut tr.text));
+        }
+        Ok(tr)
+    }
+
+    fn transcribe_with_retry(&mut self, audio: &[f32], language: Option<&str>, prompt: &str) -> Result<Transcript, String> {
         let secs = audio.len() as f32 / SAMPLE_RATE as f32;
         if secs >= 28.0 || language.is_none() {
             return self.run(audio, language, prompt, 0);
@@ -163,7 +171,7 @@ impl Transcriber {
             }
         }
         let avg_logprob = if n_tokens == 0 { 0.0 } else { logprob_sum / n_tokens as f32 };
-        Ok(Transcript { text: clean(&text), avg_logprob, retried_from: None })
+        Ok(Transcript { text: clean(&text), avg_logprob, retried_from: None, dropped_echo: None })
     }
 
     /// Language Whisper used for the last transcription (the detected one when auto).
@@ -178,6 +186,8 @@ pub struct Transcript {
     pub avg_logprob: f32,
     /// When the fast pass looked wrong: its text and score (we then used the full window).
     pub retried_from: Option<(String, f32)>,
+    /// Text thrown away because it only repeated the vocabulary (see `echoes_vocabulary`).
+    pub dropped_echo: Option<String>,
 }
 
 impl Transcript {
@@ -198,6 +208,29 @@ fn repetitive(text: &str) -> bool {
     }
     let distinct: std::collections::HashSet<&String> = words.iter().collect();
     (distinct.len() as f32) / (words.len() as f32) < 0.35
+}
+
+/// The vocabulary is passed to Whisper as preceding text. On a short or unclear clip,
+/// Whisper sometimes just repeats it back ("Ghostty, Whisper"). Treat a result as such an
+/// echo when every word in it comes from the vocabulary and it either names two or more
+/// entries, or wasn't confident. A confident single entry ("Claude Code") is kept: the
+/// person may really have said it.
+fn echoes_vocabulary(tr: &Transcript, vocabulary: &str) -> bool {
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+    };
+    let vocab_words: std::collections::HashSet<String> = words(vocabulary).into_iter().collect();
+    let text_words = words(&tr.text);
+    if text_words.is_empty() || !text_words.iter().all(|w| vocab_words.contains(w)) {
+        return false;
+    }
+    let text = format!(" {} ", text_words.join(" "));
+    let entries = vocabulary
+        .split(',')
+        .map(|e| words(e).join(" "))
+        .filter(|e| !e.is_empty() && text.contains(&format!(" {e} ")))
+        .count();
+    entries >= 2 || tr.avg_logprob < -0.5 || tr.retried_from.is_some()
 }
 
 /// Drop whisper.cpp's non-speech markers: "[BLANK_AUDIO]", "[MUSIC]", or a clip that
@@ -233,6 +266,19 @@ mod tests {
         assert!(repetitive("- 2, - 2, 2,2, - 2, 2, 3, 2, 2, 2, 1,2- 1,5-2 - 1,4 is - 1,2 almost - 2.b 2, 2 - 2,b 2, works"));
         assert!(!repetitive("Okay, it's probably my dictation, or like I'm not a native English speaker, so I guess it's my fault"));
         assert!(!repetitive("Now a quick one."));
+    }
+
+    #[test]
+    fn drops_vocabulary_echo() {
+        use super::{echoes_vocabulary, Transcript};
+        let v = "cmux, Claude Code, Ghostty, Whisper";
+        let tr = |text: &str, avg_logprob: f32| Transcript { text: text.into(), avg_logprob, retried_from: None, dropped_echo: None };
+        assert!(echoes_vocabulary(&tr("Ghostty, Whisper", -0.2), v));
+        assert!(echoes_vocabulary(&tr("Whisper", -0.8), v));
+        assert!(!echoes_vocabulary(&tr("Claude Code", -0.1), v));
+        assert!(!echoes_vocabulary(&tr("Open Ghostty", -0.9), v));
+        assert!(!echoes_vocabulary(&tr("", -2.0), v));
+        assert!(!echoes_vocabulary(&tr("Code", -0.9), ""));
     }
 
     #[test]

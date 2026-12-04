@@ -43,6 +43,9 @@ speech, including mixed-language use.
 - Every run creates a fresh `WhisperState` (about 10 ms). Reusing one state across
   dictations while `audio_ctx` changed corrupted later results: stuttered words and
   misheard phrases.
+- The vocabulary is passed as Whisper's initial prompt. On short or unclear clips Whisper can
+  repeat it back, or bend ordinary words toward it. Results that only repeat vocabulary entries
+  are dropped (`echoes_vocabulary`). Keep the vocabulary to unusual names, not common words.
 - Output is deterministic and doesn't depend on CPU load. If live output differs from a
   fresh replay of the same clip, look for state carried between runs.
 
